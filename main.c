@@ -57,9 +57,6 @@
 /* Fault interrupt priority */
 #define IRQ_PRIORITY                   2
 
-/* Shift value for CPU IRQ number ('intSrc' of cy_stc_sysint_t consists of CPU IRQ number and system IRQ number) */
-#define CPU_IRQ_NUMBER_SHIFT           16
-
 /* Interval value */
 #define INTERVAL_MS                    (1)
 
@@ -77,7 +74,8 @@ typedef struct
 volatile uint64_t g_flashReadData;
 
 /* Flag that is set in the fault IRQ handler and checked/cleared at other places */
-bool g_faultIrqOccurred = false;
+volatile bool g_faultIrqOccurred = false;
+volatile bool g_faultSourceIsCorrectableFlash = false;
 
 
 /* Variable that will end up as constant data in flash and will be used for the error injection test */
@@ -119,17 +117,11 @@ static void handleFaultIrq(void)
         printf("- Address:       0x%" PRIx32 "\r\n", (uint32_t)CY_FLASH_LG_SBM_BASE + faultAddress);
         printf("- ECC syndromes: 0x%" PRIx32 "(4x syndromes based on 256-bit aligned flash access)\r\n", faultInfo);
 
-        if (g_flashReadData == CORRECT_DATA)
-        {
-            printf("TEST OK!\r\n");
-        }
-        else
-        {
-            printf("TEST ERROR: Incorrect data read!\r\n");
-        }
+        g_faultSourceIsCorrectableFlash = true;
     }
     else
     {
+        g_faultSourceIsCorrectableFlash = false;
         printf("TEST ERROR: Unexpected fault source (0x%" PRIx32 ") detected!\r\n", (uint32_t)errorSource);
     }
 
@@ -163,7 +155,7 @@ void Cy_SysLib_ProcessingFault(void)
        Register (BFAR) should be valid and hold the address of the test variable */
     if ((cy_faultFrame.cfsr.cfsrBits.precisErr == 1) &&
             (cy_faultFrame.cfsr.cfsrBits.bfarValid == 1) &&
-            (cy_faultFrame.bfar == (uint32_t)&FLASH_TEST_VAR))
+            ((cy_faultFrame.bfar & ~0x1fu) == ((uint32_t)&FLASH_TEST_VAR & ~0x1fu)))
     {
         printf("TEST OK!\r\n");
     }
@@ -217,7 +209,7 @@ static void initFaultHandling(void)
     /* Set up the interrupt processing */
     cy_stc_sysint_t irqCfg =
     {
-        .intrSrc = ((NvicMux3_IRQn << CPU_IRQ_NUMBER_SHIFT) | cpuss_interrupts_fault_0_IRQn),
+        .intrSrc = (cy_sysint_int_src_t)((NvicMux3_IRQn << CY_SYSINT_INTRSRC_MUXIRQ_SHIFT) | cpuss_interrupts_fault_0_IRQn),
         .intrPriority = IRQ_PRIORITY,
     };
     if (Cy_SysInt_Init(&irqCfg, &handleFaultIrq) != CY_SYSINT_SUCCESS)
@@ -340,20 +332,13 @@ static uint8_t getParityForValue(uint64_t value64)
 *******************************************************************************/
 static void injectParity(uint32_t flashAddr, uint8_t parity)
 {
-    uint32_t wordAddr;
+    cy_en_flashdrv_status_t status;
 
-    /* The register expects a relative 64-bit word address/index */
-    wordAddr = (flashAddr - CY_FLASH_LG_SBM_BASE) / BYTES_PER_64_BIT_WORD;
-
-    /* Set the parity and target address */
-    FLASHC_ECC_CTL = _VAL2FLD(FLASHC_ECC_CTL_PARITY, parity) |
-                     _VAL2FLD(FLASHC_ECC_CTL_WORD_ADDR, wordAddr);
-
-    /* Enable ECC injection */
-    CY_REG32_CLR_SET(FLASHC_FLASH_CTL, FLASHC_FLASH_CTL_MAIN_ECC_INJ_EN, 1);
-
-    /* Read back register to ensure that the previous register writes got effective */
-    FLASHC_FLASH_CTL;
+    status = Cy_Flashc_InjectECC(CY_FLASH_MAIN_REGION, flashAddr, parity);
+    if (status != CY_FLASH_DRV_SUCCESS)
+    {
+        printf("TEST ERROR: ECC injection failed (status 0x%" PRIx32 ")!\r\n", (uint32_t)status);
+    }
 }
 
 /*******************************************************************************
@@ -376,9 +361,14 @@ static void executeTestAccess(void)
     g_flashReadData = 0;
     /* Clear flag that is used to detect the IRQ occurrence */
     g_faultIrqOccurred = false;
+    g_faultSourceIsCorrectableFlash = false;
     /* Invalidate the respective address in the D-Cache to ensure that the test access hits the flash controller */
-#if defined CY_DEVICE_TVIIBH8M
+#if defined (CY_DEVICE_TVIIBH8M) || defined (CY_DEVICE_TVIIBH4M) || defined (CY_DEVICE_TVIIBH16M) || defined (CY_DEVICE_TVIIC2D6M) || defined (CY_DEVICE_TVIIC2D4M)
     SCB_InvalidateDCache_by_Addr((void*)&FLASH_TEST_VAR, sizeof(FLASH_TEST_VAR));
+#endif
+    /* Invalidate the Flash controller read path so the injected parity is evaluated. */
+#if defined (CY_DEVICE_TVIIBE4M) || defined (CY_DEVICE_TVIIBE1M)
+    FLASHC_FLASH_CMD = FLASHC_V2_FLASH_CMD_INV_Msk | FLASHC_V2_FLASH_CMD_BUFF_INV_Msk;
 #endif
     /* Make the test access. The address of the test variable is used to prevent compiler optimization */
     g_flashReadData = *((volatile const uint64_t*)&FLASH_TEST_VAR);
@@ -414,6 +404,9 @@ int main(void)
     /* Enable global interrupts */
     __enable_irq();
 
+    /* Preserve the bus fault as a precise exception for non-correctable Flash ECC. */
+    SCB->SHCSR |= SCB_SHCSR_BUSFAULTENA_Msk;
+
     /* Initialize retarget-io to use the debug UART port */
     /* Debug UART init */
     result = (cy_rslt_t)Cy_SCB_UART_Init(UART_HW, &UART_config, &UART_context);
@@ -444,7 +437,8 @@ int main(void)
 
     initFaultHandling();
 
-    correctParity = getParityForValue(FLASH_TEST_VAR);
+    /* Calculate parity without reading the target flash location before injection. */
+    correctParity = getParityForValue(CORRECT_DATA);
 
     printf("Info about test variable in flash\r\n");
     printf("- Address:            0x%" PRIx32 "\r\n", (uint32_t)&FLASH_TEST_VAR);
@@ -474,9 +468,17 @@ int main(void)
     injectParity((uint32_t)&FLASH_TEST_VAR, correctParity ^ 0x01); /* Flip 1 bit */
     executeTestAccess();
     Cy_SysLib_Delay(INTERVAL_MS);
-    if (g_faultIrqOccurred == false)
+    if ((g_faultIrqOccurred == false) || (g_faultSourceIsCorrectableFlash == false))
     {
         printf("TEST ERROR: Fault IRQ has not occurred!\r\n");
+    }
+    else if (g_flashReadData != CORRECT_DATA)
+    {
+        printf("TEST ERROR: Incorrect data read!\r\n");
+    }
+    else
+    {
+        printf("TEST OK!\r\n");
     }
     printf("\r\n");
 
